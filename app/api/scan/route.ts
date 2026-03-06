@@ -31,111 +31,158 @@ function shouldSkip(filename: string): boolean {
   return false;
 }
 
+function scanContent(content: string): { type: string; match: string }[] {
+  const findings: { type: string; match: string }[] = [];
+  for (const { name, pattern } of SECRET_PATTERNS) {
+    pattern.lastIndex = 0;
+    const matches = content.match(pattern);
+    if (matches) {
+      findings.push({
+        type: name,
+        match: matches[0].substring(0, 60) + (matches[0].length > 60 ? "..." : ""),
+      });
+    }
+  }
+  return findings;
+}
+
 async function githubFetch(url: string, token?: string) {
   const headers: Record<string, string> = {
     Accept: "application/vnd.github.v3+json",
     "User-Agent": "SecretScan/1.0",
   };
   if (token) headers["Authorization"] = `token ${token}`;
-  const res = await fetch(url, { headers });
-  return res;
+  return fetch(url, { headers });
 }
 
-async function scanFile(
-  downloadUrl: string,
-  filePath: string,
-  repoName: string,
-  htmlUrl: string,
-  token?: string
-): Promise<{ type: string; file: string; repo: string; line: string; url: string }[]> {
-  try {
-    const res = await githubFetch(downloadUrl, token);
-    if (!res.ok) return [];
-    const content = await res.text();
-    const findings: { type: string; file: string; repo: string; line: string; url: string }[] = [];
+// Scan HEAD of a repo (free tier)
+async function scanHead(owner: string, repo: string, token?: string) {
+  const findings: { type: string; file: string; commitSha: string; commitDate: string; url: string; match: string }[] = [];
+  let filesScanned = 0;
 
-    for (const { name, pattern } of SECRET_PATTERNS) {
-      pattern.lastIndex = 0;
-      const matches = content.match(pattern);
-      if (matches && matches.length > 0) {
+  const treeRes = await githubFetch(
+    `https://api.github.com/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`,
+    token
+  );
+  if (!treeRes.ok) return { findings, filesScanned };
+  const tree = await treeRes.json();
+  const files = (tree.tree || [])
+    .filter((f: { type: string; path: string }) => f.type === "blob" && !shouldSkip(f.path))
+    .slice(0, 30);
+
+  for (const file of files) {
+    try {
+      const raw = await fetch(
+        `https://raw.githubusercontent.com/${owner}/${repo}/HEAD/${file.path}`
+      );
+      if (!raw.ok) continue;
+      const content = await raw.text();
+      filesScanned++;
+      const matches = scanContent(content);
+      for (const m of matches) {
         findings.push({
-          type: name,
-          file: filePath,
-          repo: repoName,
-          line: matches[0].substring(0, 60) + (matches[0].length > 60 ? "..." : ""),
-          url: htmlUrl,
+          type: m.type,
+          file: file.path,
+          commitSha: "HEAD",
+          commitDate: "current",
+          url: `https://github.com/${owner}/${repo}/blob/HEAD/${file.path}`,
+          match: m.match,
         });
       }
-    }
-
-    return findings;
-  } catch {
-    return [];
+    } catch { /* skip */ }
   }
+
+  return { findings, filesScanned };
 }
 
-async function scanTree(
-  owner: string,
-  repo: string,
-  token?: string
-): Promise<{ findings: { type: string; file: string; repo: string; line: string; url: string }[]; filesScanned: number }> {
-  try {
-    const repoRes = await githubFetch(
-      `https://api.github.com/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`,
-      token
-    );
-    if (!repoRes.ok) return { findings: [], filesScanned: 0 };
+// Scan full commit history (paid tier)
+async function scanHistory(owner: string, repo: string, token?: string) {
+  const findings: { type: string; file: string; commitSha: string; commitDate: string; url: string; match: string }[] = [];
+  let commitsScanned = 0;
+  let filesScanned = 0;
+  const seenSecrets = new Set<string>();
 
-    const treeData = await repoRes.json();
-    const files = (treeData.tree || []).filter(
-      (item: { type: string; path: string }) =>
-        item.type === "blob" && !shouldSkip(item.path)
-    );
+  // Get all commits (up to 100)
+  const commitsRes = await githubFetch(
+    `https://api.github.com/repos/${owner}/${repo}/commits?per_page=100`,
+    token
+  );
+  if (!commitsRes.ok) return { findings, commitsScanned, filesScanned };
+  const commits = await commitsRes.json();
+  if (!Array.isArray(commits)) return { findings, commitsScanned, filesScanned };
 
-    // Limit to 50 files per repo to avoid rate limits
-    const filesToScan = files.slice(0, 50);
-    let filesScanned = 0;
-    const allFindings: { type: string; file: string; repo: string; line: string; url: string }[] = [];
-
-    // Scan files with concurrency limit of 5
-    const chunks = [];
-    for (let i = 0; i < filesToScan.length; i += 5) {
-      chunks.push(filesToScan.slice(i, i + 5));
-    }
-
-    for (const chunk of chunks) {
-      const results = await Promise.all(
-        chunk.map(async (file: { path: string; sha: string }) => {
-          filesScanned++;
-          const downloadUrl = `https://raw.githubusercontent.com/${owner}/${repo}/HEAD/${file.path}`;
-          const htmlUrl = `https://github.com/${owner}/${repo}/blob/HEAD/${file.path}`;
-          return scanFile(downloadUrl, file.path, `${owner}/${repo}`, htmlUrl, token);
-        })
+  // Scan each commit's patch (diff)
+  for (const commit of commits.slice(0, 50)) {
+    try {
+      const commitRes = await githubFetch(
+        `https://api.github.com/repos/${owner}/${repo}/commits/${commit.sha}`,
+        token
       );
-      allFindings.push(...results.flat());
-    }
+      if (!commitRes.ok) continue;
+      const commitData = await commitRes.json();
+      commitsScanned++;
 
-    return { findings: allFindings, filesScanned };
-  } catch {
-    return { findings: [], filesScanned: 0 };
+      const files = commitData.files || [];
+      for (const file of files) {
+        if (shouldSkip(file.filename)) continue;
+        if (!file.patch) continue;
+        filesScanned++;
+
+        // Only scan added lines (lines starting with +)
+        const addedLines = file.patch
+          .split("\n")
+          .filter((line: string) => line.startsWith("+") && !line.startsWith("+++"))
+          .join("\n");
+
+        const matches = scanContent(addedLines);
+        for (const m of matches) {
+          // Deduplicate: same secret type in same file across commits
+          const key = `${m.type}:${file.filename}:${m.match}`;
+          if (seenSecrets.has(key)) continue;
+          seenSecrets.add(key);
+
+          findings.push({
+            type: m.type,
+            file: file.filename,
+            commitSha: commit.sha.substring(0, 7),
+            commitDate: commit.commit?.committer?.date
+              ? new Date(commit.commit.committer.date).toLocaleDateString()
+              : "unknown",
+            url: `https://github.com/${owner}/${repo}/commit/${commit.sha}`,
+            match: m.match,
+          });
+        }
+      }
+    } catch { /* skip */ }
   }
+
+  return { findings, commitsScanned, filesScanned };
 }
 
 export async function GET(req: NextRequest) {
   const username = req.nextUrl.searchParams.get("username");
+  const repo = req.nextUrl.searchParams.get("repo");
+  const mode = req.nextUrl.searchParams.get("mode") || "head"; // "head" | "history"
+  const token = process.env.GITHUB_TOKEN;
+
   if (!username) {
     return NextResponse.json({ error: "Username is required" }, { status: 400 });
   }
 
-  const token = process.env.GITHUB_TOKEN;
-
   try {
-    // Fetch user repos (public only, up to 10)
+    // If scanning a single repo in history mode
+    if (repo && mode === "history") {
+      const result = await scanHistory(username, repo, token);
+      return NextResponse.json({
+        results: [{ repo: `${username}/${repo}`, ...result }],
+      });
+    }
+
+    // Fetch public repos
     const reposRes = await githubFetch(
       `https://api.github.com/users/${username}/repos?per_page=10&sort=updated&type=public`,
       token
     );
-
     if (!reposRes.ok) {
       if (reposRes.status === 404) {
         return NextResponse.json({ error: `GitHub user "${username}" not found` }, { status: 404 });
@@ -145,20 +192,14 @@ export async function GET(req: NextRequest) {
 
     const repos = await reposRes.json();
     if (!Array.isArray(repos) || repos.length === 0) {
-      return NextResponse.json({ results: [], totalRepos: 0 });
+      return NextResponse.json({ results: [] });
     }
 
-    // Scan up to 5 most recently updated repos
     const reposToScan = repos.slice(0, 5);
-
     const results = await Promise.all(
-      reposToScan.map(async (repo: { name: string; full_name: string }) => {
-        const { findings, filesScanned } = await scanTree(username, repo.name, token);
-        return {
-          repo: repo.full_name,
-          findings,
-          filesScanned,
-        };
+      reposToScan.map(async (r: { name: string; full_name: string }) => {
+        const { findings, filesScanned } = await scanHead(username, r.name, token);
+        return { repo: r.full_name, findings, filesScanned, commitsScanned: 1 };
       })
     );
 
